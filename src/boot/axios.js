@@ -1,24 +1,109 @@
-import { defineBoot } from '#q-app/wrappers'
-import axios from 'axios'
+import { defineBoot } from "#q-app/wrappers";
+import axios from "axios";
+import { Notify } from "quasar";
 
-// Be careful when using SSR for cross-request state pollution
-// due to creating a Singleton instance here;
-// If any client changes this (global) instance, it might be a
-// good idea to move this instance creation inside of the
-// "export default () => {}" function below (which runs individually
-// for each client)
-const api = axios.create({ baseURL: 'https://api.example.com' })
+const api = axios.create({ baseURL: "http://localhost:8000/api" });
+const api_erp = axios.create({ baseURL: "http://localhost:5000" });
+
+function getTokens() {
+  return {
+    access: localStorage.getItem("access_token"),
+    refresh: localStorage.getItem("refresh_token"),
+  };
+}
+
+function setAuthHeader(token) {
+  if (token) {
+    api.defaults.headers.common["Authorization"] = `Bearer ${token}`;
+  } else {
+    delete api.defaults.headers.common["Authorization"];
+  }
+}
+
+const tokens = getTokens();
+setAuthHeader(tokens.access);
+
+let isRefreshing = false;
+let failedQueue = [];
+
+function processQueue(error, token = null) {
+  failedQueue.forEach((prom) => {
+    if (error) {
+      prom.reject(error);
+    } else {
+      prom.resolve(token);
+    }
+  });
+  failedQueue = [];
+}
+
+api.interceptors.response.use(
+  (response) => response,
+  (error) => {
+    const originalRequest = error.config;
+
+    if (
+      error.response &&
+      error.response.status === 401 &&
+      !originalRequest._retry
+    ) {
+      if (isRefreshing) {
+        return new Promise((resolve, reject) => {
+          failedQueue.push({ resolve, reject });
+        })
+          .then((token) => {
+            originalRequest.headers["Authorization"] = "Bearer " + token;
+            return api(originalRequest);
+          })
+          .catch((err) => Promise.reject(err));
+      }
+
+      originalRequest._retry = true;
+      isRefreshing = true;
+
+      const refreshToken = localStorage.getItem("refresh_token");
+
+      if (!refreshToken) {
+        isRefreshing = false;
+        Notify.create({
+          type: "negative",
+          message: "Sessão expirada, faça login novamente.",
+        });
+        return Promise.reject(error);
+      }
+
+      return new Promise((resolve, reject) => {
+        api
+          .post("token/refresh/", { refresh: refreshToken })
+          .then(({ data }) => {
+            localStorage.setItem("access_token", data.access);
+            setAuthHeader(data.access);
+            originalRequest.headers["Authorization"] = "Bearer " + data.access;
+            processQueue(null, data.access);
+            resolve(api(originalRequest));
+          })
+          .catch((err) => {
+            processQueue(err, null);
+            Notify.create({
+              type: "negative",
+              message: "Sessão expirada, faça login novamente.",
+            });
+            reject(err);
+          })
+          .finally(() => {
+            isRefreshing = false;
+          });
+      });
+    }
+
+    return Promise.reject(error);
+  }
+);
 
 export default defineBoot(({ app }) => {
-  // for use inside Vue files (Options API) through this.$axios and this.$api
+  app.config.globalProperties.$axios = axios;
+  app.config.globalProperties.$api = api;
+  app.config.globalProperties.$api_erp = api_erp;
+});
 
-  app.config.globalProperties.$axios = axios
-  // ^ ^ ^ this will allow you to use this.$axios (for Vue Options API form)
-  //       so you won't necessarily have to import axios in each vue file
-
-  app.config.globalProperties.$api = api
-  // ^ ^ ^ this will allow you to use this.$api (for Vue Options API form)
-  //       so you can easily perform requests against your app's API
-})
-
-export { api }
+export { api, api_erp };
